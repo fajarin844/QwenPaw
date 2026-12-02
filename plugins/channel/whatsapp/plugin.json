@@ -1,0 +1,30 @@
+{
+  "id": "whatsapp",
+  "name": "WhatsApp",
+  "version": "0.1.0",
+  "type": "channel",
+  "description": "WhatsApp messaging over a self-hosted WAHA gateway (REST + WebSocket events).",
+  "author": "QwenPaw Community",
+  "entry": {
+    "descriptor": "channel.json"
+  },
+  "qwenpaw_version": {
+    "min": "2.3.1"
+  },
+  "publish": false,
+  "sdk": {
+    "version": "1.2.0",
+    "capabilities": [
+      "channels",
+      "resources",
+      "storage",
+      "logging",
+      "dependencies"
+    ]
+  },
+  "optional_dependencies": {
+    "transport": [
+      "websockets>=15.0.1,<16"
+    ]
+  }
+}

@@ -2298,6 +2298,36 @@ export function ChannelDrawer({
             <Switch disabled={activeKey === "console"} />
           </Form.Item>
 
+          {!isBuiltin &&
+            activeKey &&
+            channelSchema?.qrcode_available &&
+            channelSchema.config_fields.length > 0 && (
+              <QrcodeAuthBlock
+                {...qrcodeAuthProps}
+                agentId={agentId}
+                label={t("channels.pluginQrcodeTitle")}
+                buttonText={t("channels.pluginQrcodeFetch")}
+                imageAlt="Channel pairing QR code"
+                hintText={t("channels.pluginQrcodeHint")}
+                channel={activeKey}
+                successStatus="success"
+                successCredentialKey="status"
+                pollInterval={2000}
+                pollTimeout={180000}
+                maxPollCount={90}
+                onSuccess={() => {
+                  message.success(t("channels.pluginQrcodeSuccess"));
+                }}
+                onError={(type) => {
+                  if (type === "expired") {
+                    message.warning(t("channels.pluginQrcodeExpired"));
+                  } else {
+                    message.error(t("channels.pluginQrcodeFailed"));
+                  }
+                }}
+              />
+            )}
+
           {renderKnownChannelFields(channelSchema?.form_kind ?? activeKey) ??
             (isBuiltin ? null : renderCustomExtraFields(initialValues))}
 
