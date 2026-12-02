@@ -11,12 +11,16 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import re
+from secrets import token_urlsafe
+import time
 from typing import Any, Callable, Mapping, Sequence
 
 from qwenpaw.plugins.channel_management import (
+    ChannelAuthorization,
     ChannelManagementFailure,
     ChannelManagementRequest,
     ChannelManagementResult,
+    ChannelQRCode,
     ChannelVerification,
 )
 from qwenpaw.plugins.channel_workers import (
@@ -449,13 +453,13 @@ class WhatsAppDriver(ChannelDriver):
     async def manage(
         request: ChannelManagementRequest,
     ) -> ChannelManagementResult:
-        """Support the console "verify connection" action."""
-        if request.operation != "connection.verify":
+        """Support console pairing flows and the "verify connection" action."""
+        handler = _MANAGEMENT_OPERATIONS.get(request.operation)
+        if handler is None:
             return ChannelManagementFailure(
                 "MANAGEMENT_UNSUPPORTED",
                 unsupported=True,
             )
-        level = request.verification_level or "reachability"
         try:
             config = WhatsAppConfig.from_mapping(dict(request.config))
         except ValueError:
@@ -466,37 +470,167 @@ class WhatsAppDriver(ChannelDriver):
                 config.api_key,
                 timeout=config.request_timeout,
             ),
-            "waha-verify",
+            f"waha-{request.operation.replace('.', '-')}",
         )
-        try:
-            info = await client.get_session(config.session)
-        except WahaError as exc:
-            return ChannelVerification(
-                level,
-                "failed",
-                reason_code=exc.code,
-                notes=(exc.message[:200],),
-            )
-        if info is None:
-            return ChannelVerification(
-                level,
-                "failed",
-                reason_code="WAHA_SESSION_MISSING",
-                notes=(
-                    f"Create session '{config.session}' at "
-                    f"{config.dashboard_url}",
-                ),
-            )
-        status = str(info.get("status") or "UNKNOWN")
-        if level == "credentials" and status != "WORKING":
-            return ChannelVerification(
-                level,
-                "failed",
-                reason_code="WAHA_SESSION_NOT_WORKING",
-                notes=(f"Session status: {status}",),
-            )
+        return await handler(request, config, client)
+
+
+async def _manage_verify(
+    request: ChannelManagementRequest,
+    config: WhatsAppConfig,
+    client: WahaClient,
+) -> ChannelManagementResult:
+    level = request.verification_level or "reachability"
+    try:
+        info = await client.get_session(config.session)
+    except WahaError as exc:
         return ChannelVerification(
             level,
-            "passed",
+            "failed",
+            reason_code=exc.code,
+            notes=(exc.message[:200],),
+        )
+    if info is None:
+        return ChannelVerification(
+            level,
+            "failed",
+            reason_code="WAHA_SESSION_MISSING",
+            notes=(
+                f"Create session '{config.session}' at {config.dashboard_url}",
+            ),
+        )
+    status = _session_status(info)
+    if level == "credentials" and status != "WORKING":
+        return ChannelVerification(
+            level,
+            "failed",
+            reason_code="WAHA_SESSION_NOT_WORKING",
             notes=(f"Session status: {status}",),
         )
+    return ChannelVerification(
+        level,
+        "passed",
+        notes=(f"Session status: {status}",),
+    )
+
+
+async def _manage_qr_fetch(
+    request: ChannelManagementRequest,
+    config: WhatsAppConfig,
+    client: WahaClient,
+) -> ChannelManagementResult:
+    """Start the WAHA session if needed, then hand back its pairing payload."""
+    try:
+        info = await client.get_session(config.session)
+        status = _session_status(info) if info is not None else ""
+        if info is None:
+            if not config.auto_start:
+                return ChannelManagementFailure("WAHA_SESSION_MISSING")
+            await client.create_session(config.session, start=True)
+        elif status == "WORKING":
+            return ChannelManagementFailure("WAHA_ALREADY_PAIRED")
+        elif status not in _PAIRING_STATUSES:
+            if not config.auto_start:
+                return ChannelManagementFailure("WAHA_SESSION_NOT_STARTED")
+            await client.start_session(config.session)
+        return await _pairing_payload(request, config, client)
+    except WahaError as exc:
+        return ChannelManagementFailure(exc.code)
+
+
+async def _pairing_payload(
+    request: ChannelManagementRequest,
+    config: WhatsAppConfig,
+    client: WahaClient,
+) -> ChannelManagementResult:
+    """Retry briefly: WAHA serves a payload only once it wants a scan."""
+    reason = "WAHA_QR_UNAVAILABLE"
+    for delay in _QR_RETRY_DELAYS:
+        if delay:
+            if request.remaining_timeout() <= delay:
+                break
+            await asyncio.sleep(delay)
+        try:
+            value = await client.pairing_qr(config.session)
+        except WahaError as exc:
+            if exc.status not in _QR_PENDING_STATUSES:
+                raise
+            reason = exc.code
+            continue
+        return ChannelQRCode(
+            value,
+            f"{int(time.time())}.{token_urlsafe(_CONTINUATION_BYTES)}",
+            _QR_TTL_SECONDS,
+        )
+    return ChannelManagementFailure(reason)
+
+
+async def _manage_qr_poll(
+    request: ChannelManagementRequest,
+    config: WhatsAppConfig,
+    client: WahaClient,
+) -> ChannelManagementResult:
+    """Map the WAHA session status onto the console QR poll vocabulary."""
+    try:
+        info = await client.get_session(config.session)
+    except WahaError as exc:
+        return ChannelAuthorization("fail", {"fail_reason": exc.code})
+    if info is None:
+        return ChannelAuthorization(
+            "fail",
+            {"fail_reason": "WAHA_SESSION_MISSING"},
+        )
+    status = _session_status(info)
+    if status == "WORKING":
+        return ChannelAuthorization("success", {"status": status})
+    if status in _PAIRING_FAILURES:
+        return ChannelAuthorization(
+            "fail",
+            {"fail_reason": f"WAHA_SESSION_{status}"},
+        )
+    if status == "SCAN_QR_CODE":
+        if _qr_is_stale(request.continuation):
+            return ChannelAuthorization(
+                "expired",
+                {"fail_reason": "WAHA_QR_EXPIRED"},
+            )
+        return ChannelAuthorization("waiting")
+    return ChannelAuthorization(status.lower() if status else "waiting")
+
+
+def _session_status(info: Mapping[str, Any]) -> str:
+    return str(info.get("status") or "UNKNOWN").upper()
+
+
+def _qr_is_stale(continuation: str | None) -> bool:
+    """A parked QR code is dead after WAHA's first 60 second window."""
+    if not continuation:
+        return False
+    stamp, _, _ = continuation.partition(".")
+    try:
+        fetched = float(stamp)
+    except ValueError:
+        return False
+    return time.time() - fetched >= _QR_TTL_SECONDS - 5
+
+
+_MANAGEMENT_OPERATIONS = {
+    "connection.verify": _manage_verify,
+    "qrcode.fetch": _manage_qr_fetch,
+    "qrcode.poll": _manage_qr_poll,
+}
+_PAIRING_STATUSES = {
+    "SCAN_QR_CODE",
+    "PASSKEY_REQUIRED",
+    "PASSKEY_CONFIRMATION_REQUIRED",
+}
+_PAIRING_FAILURES = {
+    "FAILED",
+    "STOPPED",
+    "PASSKEY_REQUIRED",
+    "PASSKEY_CONFIRMATION_REQUIRED",
+}
+_QR_PENDING_STATUSES = {404, 409, 422}
+_QR_RETRY_DELAYS = (0.0, 0.4, 0.8, 1.2)
+_QR_TTL_SECONDS = 60
+_CONTINUATION_BYTES = 24

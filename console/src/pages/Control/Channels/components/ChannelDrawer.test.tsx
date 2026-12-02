@@ -822,6 +822,32 @@ describe("ChannelDrawer plugin schema rendering", () => {
     expect(screen.getByText("Note")).toBeTruthy();
   });
 
+  it("offers QR pairing for plugin channels that declare it", () => {
+    renderDrawer({
+      activeKey: "whatsapp",
+      isBuiltin: false,
+      channelSchema: {
+        qrcode_available: true,
+        config_fields: [{ name: "waha_url", label: "WAHA URL", type: "text" }],
+      },
+    });
+
+    expect(screen.getByTestId("qr-whatsapp")).toBeTruthy();
+  });
+
+  it("hides QR pairing when the channel cannot start one", () => {
+    renderDrawer({
+      activeKey: "whatsapp",
+      isBuiltin: false,
+      channelSchema: {
+        qrcode_available: false,
+        config_fields: [{ name: "waha_url", label: "WAHA URL", type: "text" }],
+      },
+    });
+
+    expect(screen.queryByTestId("qr-whatsapp")).toBeNull();
+  });
+
   it("falls back through the localization chain for dict labels", () => {
     const schema = {
       config_fields: [

@@ -453,16 +453,23 @@ async def test_send_requires_a_chat_target(tmp_path):
     assert caught.value.reason_code == "OUTBOUND_TARGET_UNKNOWN"
 
 
-def _management(resources, operation="connection.verify", level="credentials"):
+def _management(
+    resources,
+    operation="connection.verify",
+    level="credentials",
+    continuation=None,
+    **config,
+):
     return ChannelManagementRequest(
         request_id="request-1",
         plugin_id="whatsapp",
         workspace_id="default",
         channel_key="whatsapp",
         operation=operation,
-        config=_config(),
+        config=_config(**config),
         resources=resources,
         deadline=asyncio.get_running_loop().time() + 30,
+        continuation=continuation,
         verification_level=level,
     )
 
@@ -489,9 +496,136 @@ async def test_verify_reports_a_missing_session(monkeypatch):
 
 async def test_unsupported_management_operation_is_declared():
     result = await WhatsAppDriver.manage(
-        _management(FakeResources(), operation="qrcode.fetch"),
+        _management(FakeResources(), operation="qrcode.cancel"),
     )
     assert result.unsupported is True
+
+
+def _pairing(request):
+    if request.url.path == "/api/sessions/default":
+        return httpx.Response(
+            200,
+            json={"name": "default", "status": "SCAN_QR_CODE"},
+        )
+    if request.url.path == "/api/default/auth/qr":
+        assert request.url.params.get("format") == "raw"
+        return httpx.Response(200, json={"value": "2@pairing-payload"})
+    raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+
+async def test_qrcode_fetch_returns_the_pairing_payload(monkeypatch):
+    monkeypatch.setattr(mod, "WahaClient", lambda *a, **k: _client(_pairing))
+    result = await WhatsAppDriver.manage(
+        _management(FakeResources(), operation="qrcode.fetch"),
+    )
+    assert result.scan_url == "2@pairing-payload"
+    assert result.continuation
+    assert result.expires_in_seconds == 60
+
+
+async def test_qrcode_fetch_starts_a_missing_session(monkeypatch):
+    seen: list[str] = []
+
+    def handler(request):
+        seen.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/api/sessions/default":
+            return httpx.Response(404, json={"message": "missing"})
+        if request.url.path == "/api/sessions":
+            return httpx.Response(201, json={"status": "STARTING"})
+        if request.url.path == "/api/default/auth/qr":
+            return httpx.Response(200, json={"value": "2@fresh"})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    monkeypatch.setattr(mod, "WahaClient", lambda *a, **k: _client(handler))
+    result = await WhatsAppDriver.manage(
+        _management(FakeResources(), operation="qrcode.fetch"),
+    )
+    assert result.scan_url == "2@fresh"
+    assert seen[:2] == ["GET /api/sessions/default", "POST /api/sessions"]
+
+
+async def test_qrcode_fetch_without_auto_start_needs_a_session(monkeypatch):
+    def handler(request):
+        return httpx.Response(404, json={"message": "missing"})
+
+    monkeypatch.setattr(mod, "WahaClient", lambda *a, **k: _client(handler))
+    result = await WhatsAppDriver.manage(
+        _management(
+            FakeResources(), operation="qrcode.fetch", auto_start=False
+        ),
+    )
+    assert result.reason_code == "WAHA_SESSION_MISSING"
+
+
+async def test_qrcode_fetch_reports_an_already_paired_session(monkeypatch):
+    def handler(request):
+        return httpx.Response(200, json={"status": "WORKING"})
+
+    monkeypatch.setattr(mod, "WahaClient", lambda *a, **k: _client(handler))
+    result = await WhatsAppDriver.manage(
+        _management(FakeResources(), operation="qrcode.fetch"),
+    )
+    assert result.reason_code == "WAHA_ALREADY_PAIRED"
+
+
+async def test_qrcode_poll_reports_a_paired_session(monkeypatch):
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={"status": "WORKING", "me": {"id": "628@c.us"}},
+        )
+
+    monkeypatch.setattr(mod, "WahaClient", lambda *a, **k: _client(handler))
+    result = await WhatsAppDriver.manage(
+        _management(FakeResources(), operation="qrcode.poll"),
+    )
+    assert result.status == "success"
+    assert result.credentials == {"status": "WORKING"}
+
+
+async def test_qrcode_poll_waits_while_the_qr_is_unscanned(monkeypatch):
+    monkeypatch.setattr(mod, "WahaClient", lambda *a, **k: _client(_pairing))
+    result = await WhatsAppDriver.manage(
+        _management(FakeResources(), operation="qrcode.poll"),
+    )
+    assert result.status == "waiting"
+
+
+async def test_qrcode_poll_expires_a_qr_that_waited_too_long(monkeypatch):
+    monkeypatch.setattr(mod, "WahaClient", lambda *a, **k: _client(_pairing))
+    result = await WhatsAppDriver.manage(
+        _management(
+            FakeResources(),
+            operation="qrcode.poll",
+            continuation="1.deadbeef",
+        ),
+    )
+    assert result.status == "expired"
+    assert result.credentials == {"fail_reason": "WAHA_QR_EXPIRED"}
+
+
+async def test_qrcode_poll_reports_a_failed_session(monkeypatch):
+    def handler(request):
+        return httpx.Response(200, json={"status": "FAILED"})
+
+    monkeypatch.setattr(mod, "WahaClient", lambda *a, **k: _client(handler))
+    result = await WhatsAppDriver.manage(
+        _management(FakeResources(), operation="qrcode.poll"),
+    )
+    assert result.status == "fail"
+    assert result.credentials == {"fail_reason": "WAHA_SESSION_FAILED"}
+
+
+async def test_qrcode_poll_reports_a_missing_session(monkeypatch):
+    def handler(request):
+        return httpx.Response(404, json={"message": "missing"})
+
+    monkeypatch.setattr(mod, "WahaClient", lambda *a, **k: _client(handler))
+    result = await WhatsAppDriver.manage(
+        _management(FakeResources(), operation="qrcode.poll"),
+    )
+    assert result.status == "fail"
+    assert result.credentials == {"fail_reason": "WAHA_SESSION_MISSING"}
 
 
 async def test_stop_cancels_the_event_task(tmp_path):

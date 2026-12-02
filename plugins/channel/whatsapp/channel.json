@@ -15,7 +15,7 @@
   "requires": ["transport"],
   "config_schema": {
     "title": "WhatsAppConfig",
-    "description": "WhatsApp channel backed by a self-hosted WAHA gateway.\n\nOutbound messages use the WAHA REST API and inbound messages arrive over\nthe WAHA WebSocket event stream, so no public webhook URL or tunnel is\nrequired. Pair the WhatsApp account once in the WAHA dashboard.",
+    "description": "WhatsApp channel backed by a self-hosted WAHA gateway.\n\nOutbound messages use the WAHA REST API and inbound messages arrive over\nthe WAHA WebSocket event stream, so no public webhook URL or tunnel is\nrequired. Pair the WhatsApp account once by scanning the QR code from the channel settings (the WAHA dashboard works too).",
     "type": "object",
     "properties": {
       "enabled": {
@@ -186,6 +186,7 @@
   ],
   "capabilities": [
     "channel.generic.v1",
+    "channel.management.qrcode.v1",
     "channel.management.verify.v1",
     "media"
   ]

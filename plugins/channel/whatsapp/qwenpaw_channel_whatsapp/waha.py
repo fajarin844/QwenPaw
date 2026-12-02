@@ -191,6 +191,22 @@ class WahaClient:
             side_effect_possible=True,
         )
 
+    async def pairing_qr(self, session: str) -> str:
+        """Return the raw linked-device pairing payload for *session*.
+
+        WAHA only serves a payload while the session waits for a scan, so a
+        404 here means "not pairing yet", not "session unknown".
+        """
+        value = await self._json(
+            "GET",
+            f"/api/{quote(session, safe='')}/auth/qr",
+            params={"format": "raw"},
+        )
+        payload = value.get("value") if isinstance(value, Mapping) else None
+        if not isinstance(payload, str) or not payload.strip():
+            raise WahaError("WAHA_QR_UNAVAILABLE", "empty QR payload")
+        return payload.strip()
+
     async def send_text(
         self,
         session: str,

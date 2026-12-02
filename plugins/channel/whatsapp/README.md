@@ -56,9 +56,12 @@ queues and delivery receipts stay in the host.
    | `session` | `default` (any name; one WhatsApp account per session) |
    | `enabled` | on |
 
-3. Scan the pairing QR code in the WAHA dashboard
-   (`http://127.0.0.1:3000/dashboard`) with the phone that owns the number.
-   The channel reports `connecting` until WAHA reports `WORKING`.
+3. Save the settings, then press **Show pairing QR code** in the same panel
+   and scan it with the phone that owns the number (WhatsApp → Linked devices →
+   Link a device). The QR is served by WAHA and rendered by the Console; it
+   expires after about a minute, so press the button again if the scan is late.
+   The WAHA dashboard (`http://127.0.0.1:3000/dashboard`) shows the same code if
+   you prefer it. The channel reports `connecting` until WAHA reports `WORKING`.
 
 4. Send a WhatsApp message to the linked number. In groups the bot only answers
    when it is mentioned, unless `require_mention` is turned off.
@@ -107,9 +110,13 @@ display and access policy.
 
 ## Limitations
 
-* Pairing happens in the WAHA dashboard. The channel descriptor exposes
-  `channel.management.verify.v1` but not QR management, because a WhatsApp
-  pairing payload is not an HTTP URL.
+* Pairing needs a running WAHA session. The Console asks the driver to create
+  and start the session when `auto_start` is on; with `auto_start` off you must
+  create it yourself in the WAHA dashboard. WAHA issues at most six QR codes per
+  session and then marks the session `FAILED`, so restart the session if the
+  codes run out.
+* The Console QR panel only appears once the channel configuration is saved
+  (it polls the saved `session` and gateway URL).
 * No streaming or edit-in-place: WhatsApp has no streaming primitive. Text
   `message.update` operations are supported when the host sends one.
 * Read receipts, typing indicators, reactions and polls are not implemented
